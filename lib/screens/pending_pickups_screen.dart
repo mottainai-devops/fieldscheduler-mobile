@@ -83,8 +83,8 @@ class _PendingPickupsScreenState extends State<PendingPickupsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppTheme.bgCard,
-        title: const Text('Discard Pickup',
-            style: TextStyle(color: Colors.white)),
+        title:
+            const Text('Discard Pickup', style: TextStyle(color: Colors.white)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -191,22 +191,24 @@ class _PendingPickupsScreenState extends State<PendingPickupsScreen> {
                   children: [
                     if (_pending.isNotEmpty) ...[
                       _sectionHeader('Pending (${_pending.length})'),
-                    ..._pending.map((r) => _QueueRow(
-                          row: r,
-                          isFailed: false,
-                          onRetry: null,
-                          onDiscard: () => _discard(r),
-                        )),
+                      ..._pending.map((r) => _QueueRow(
+                            row: r,
+                            isFailed: false,
+                            onRetry: null,
+                            onDiscard: () => _discard(r),
+                          )),
                       const SizedBox(height: 16),
                     ],
                     if (_failed.isNotEmpty) ...[
                       _sectionHeader('Failed (${_failed.length})'),
-                    ..._failed.map((r) => _QueueRow(
-                          row: r,
-                          isFailed: true,
-                          onRetry: () => _retry(r),
-                          onDiscard: () => _discard(r),
-                        )),
+                      ..._failed.map((r) => _QueueRow(
+                            row: r,
+                            isFailed: true,
+                            onRetry: r['quarantine_reason'] == null
+                                ? () => _retry(r)
+                                : null,
+                            onDiscard: () => _discard(r),
+                          )),
                     ],
                   ],
                 ),
@@ -256,10 +258,11 @@ class _QueueRowState extends State<_QueueRow> {
     final lotCode = (row['lot_code'] as String?) ?? '';
     final attempts = (row['attempts'] as int?) ?? 0;
     final lastError = row['last_error'] as String?;
+    final hold = row['quarantine_reason'] as String?;
     final enqueuedAt = row['enqueued_at'] as int?;
     final enqueuedStr = enqueuedAt != null
-        ? DateFormat('dd MMM HH:mm').format(
-            DateTime.fromMillisecondsSinceEpoch(enqueuedAt))
+        ? DateFormat('dd MMM HH:mm')
+            .format(DateTime.fromMillisecondsSinceEpoch(enqueuedAt))
         : '—';
 
     return Container(
@@ -296,18 +299,19 @@ class _QueueRowState extends State<_QueueRow> {
                   ),
                 ),
               ),
-                // Action menu — Retry (failed only) + Discard.
+              // Action menu — Retry (failed only) + Discard.
               // Edit is intentionally absent: discard and re-submit from the
               // route detail screen to avoid duplicate queue entries.
               PopupMenuButton<String>(
                 color: AppTheme.bgCard,
-                icon: const Icon(Icons.more_vert, color: AppTheme.textSecondary),
+                icon:
+                    const Icon(Icons.more_vert, color: AppTheme.textSecondary),
                 onSelected: (v) {
                   if (v == 'retry') widget.onRetry?.call();
                   if (v == 'discard') widget.onDiscard?.call();
                 },
                 itemBuilder: (_) => [
-                  if (widget.isFailed)
+                  if (widget.isFailed && widget.onRetry != null)
                     const PopupMenuItem(
                       value: 'retry',
                       child: Row(children: [
@@ -334,6 +338,13 @@ class _QueueRowState extends State<_QueueRow> {
             '${lotCode.isNotEmpty ? "Lot $lotCode  ·  " : ""}Queued $enqueuedStr  ·  Attempts: $attempts',
             style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
           ),
+          if (hold != null) ...[
+            const SizedBox(height: 6),
+            Text(
+                'Held locally: $hold. Do not recreate this pickup; ask an administrator '
+                'to reconcile its original billing snapshot.',
+                style: const TextStyle(color: Colors.orange, fontSize: 12)),
+          ],
           // Error message (failed items)
           if (widget.isFailed && lastError != null && lastError.isNotEmpty) ...[
             const SizedBox(height: 6),
@@ -354,7 +365,7 @@ class _QueueRowState extends State<_QueueRow> {
             afterPath: row['after_photo'] as String? ?? '',
           ),
           // Inline guidance note for failed items
-          if (widget.isFailed) ...[  
+          if (widget.isFailed && hold == null) ...[
             const SizedBox(height: 8),
             const Text(
               'To edit: Discard this entry, then re-submit from the route detail screen.',
@@ -401,13 +412,15 @@ class _PhotoRow extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(label,
-              style: const TextStyle(
-                  color: AppTheme.textSecondary, fontSize: 10)),
+              style:
+                  const TextStyle(color: AppTheme.textSecondary, fontSize: 10)),
           const SizedBox(height: 2),
           ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: Image.file(file,
-                width: 56, height: 56, fit: BoxFit.cover,
+                width: 56,
+                height: 56,
+                fit: BoxFit.cover,
                 errorBuilder: (_, __, ___) => Container(
                       width: 56,
                       height: 56,
