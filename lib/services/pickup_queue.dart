@@ -7,11 +7,13 @@ import 'package:http_parser/http_parser.dart';
 import 'api_service.dart';
 import 'database.dart';
 import 'photo_store.dart';
+import 'pickup_contract.dart';
 
 /// Thrown by [PickupQueue.enqueue] when the pending queue is at capacity.
 class QueueFullException implements Exception {
   final String message;
-  const QueueFullException([this.message = 'Queue is full (max 20 pending pickups)']);
+  const QueueFullException(
+      [this.message = 'Queue is full (max 20 pending pickups)']);
   @override
   String toString() => message;
 }
@@ -45,6 +47,24 @@ final pickupQueue = PickupQueue._();
 
 class PickupQueue extends ChangeNotifier {
   PickupQueue._();
+  PickupQueue.forTesting(
+    AppDatabase database, {
+    Future<List<ConnectivityResult>> Function()? connectivity,
+    Future<String?> Function()? readToken,
+    Future<http.StreamedResponse> Function(http.MultipartRequest)? send,
+  })  : _databaseOverride = database,
+        _connectivityOverride = connectivity,
+        _tokenOverride = readToken,
+        _sendOverride = send;
+  AppDatabase? _databaseOverride;
+  Future<List<ConnectivityResult>> Function()? _connectivityOverride;
+  Future<String?> Function()? _tokenOverride;
+  Future<http.StreamedResponse> Function(http.MultipartRequest)? _sendOverride;
+  AppDatabase get _database => _databaseOverride ?? AppDatabase.instance;
+  Future<List<ConnectivityResult>> _connectivity() =>
+      _connectivityOverride?.call() ?? Connectivity().checkConnectivity();
+  Future<String?> _readToken() =>
+      _tokenOverride?.call() ?? ApiService.readSupervisorTokenSafely();
 
   static const int _maxPending = 20;
   static const int _maxRetries = 5;
@@ -65,8 +85,8 @@ class PickupQueue extends ChangeNotifier {
 
   /// Refresh counts from DB and notify listeners.
   Future<void> refreshCounts() async {
-    _pendingCount = await AppDatabase.instance.countPending();
-    _failedCount = await AppDatabase.instance.countFailed();
+    _pendingCount = await _database.countPending();
+    _failedCount = await _database.countFailed();
     notifyListeners();
   }
 
@@ -89,21 +109,26 @@ class PickupQueue extends ChangeNotifier {
     required String afterPath,
     required String webhookUrl,
   }) async {
-    final pending = await AppDatabase.instance.countPending();
-    if (pending >= _maxPending) {
+    final pending = await _database.getAllQueuedPickups();
+    if (pending.length >= _maxPending) {
       throw const QueueFullException();
     }
 
-    final id = await AppDatabase.instance.insertPendingPickup({
+    final durablePayload = PickupContract.forNewQueue(payload);
+    final hold = durablePayload['lotCode'] != lotCode
+        ? 'Canonical lot mismatch — hold for reconciliation'
+        : PickupContract.quarantineReason(durablePayload);
+    final id = await _database.insertPendingPickup({
       'route_id': routeId,
       'customer_id': customerId,
       'customer_name': customerName,
       'lot_code': lotCode,
       'webhook_url': webhookUrl,
-      'payload_json': jsonEncode(payload),
+      'payload_json': jsonEncode(durablePayload),
       'before_photo': beforePath,
       'after_photo': afterPath,
-      'status': 'pending',
+      'status': hold == null ? 'pending' : 'failed',
+      'quarantine_reason': hold,
       'attempts': 0,
       'enqueued_at': DateTime.now().millisecondsSinceEpoch,
     });
@@ -124,10 +149,10 @@ class PickupQueue extends ChangeNotifier {
 
     try {
       // Quick connectivity check before starting the loop
-      final connectivity = await Connectivity().checkConnectivity();
-      if (connectivity == ConnectivityResult.none) return;
+      final connectivity = await _connectivity();
+      if (connectivity.contains(ConnectivityResult.none)) return;
 
-      final rows = await AppDatabase.instance.getPendingPickups();
+      final rows = await _database.getPendingPickups();
       for (final row in rows) {
         final id = row['id'] as int;
         final webhookUrl = row['webhook_url'] as String;
@@ -138,11 +163,18 @@ class PickupQueue extends ChangeNotifier {
         final routeId = row['route_id'] as int;
         final customerId = row['customer_id'] as int;
 
-        // E3: Read token LIVE from secure storage at each attempt (C4 fix)
-        final token = await ApiService.readSupervisorTokenSafely();
-
         try {
           final payload = jsonDecode(payloadJson) as Map<String, dynamic>;
+          final hold = payload['lotCode'] != row['lot_code']
+              ? 'Canonical lot mismatch — hold for reconciliation'
+              : PickupContract.quarantineReason(payload);
+          if (hold != null) {
+            await _database.quarantinePickup(id, hold);
+            continue;
+          }
+          // Read auth live, but never transmit an unauthenticated pickup.
+          final token = await _readToken();
+          if (token == null || token.isEmpty) break;
 
           // The Survey App backend expects submissions at /forms/submit with the
           // webhook URL passed as the `formId` field — NOT as the POST target URI.
@@ -152,23 +184,14 @@ class PickupQueue extends ChangeNotifier {
           final uri = Uri.parse('$surveyBaseUrl/forms/submit');
           final req = http.MultipartRequest('POST', uri);
 
-          // Attach Bearer header if token present
-          if (token != null && token.isNotEmpty) {
-            req.headers['Authorization'] = 'Bearer $token';
-          }
+          // Token presence was checked before building the request.
+          req.headers['Authorization'] = 'Bearer $token';
 
           // formId routes the submission to the correct lot/webhook on the backend
           req.fields['formId'] = webhookUrl;
 
-          // Add payload fields with null-omission
-          payload.forEach((key, value) {
-            if (value != null) {
-              final s = value.toString().trim();
-              if (s.isNotEmpty && s != 'null' && s != 'undefined') {
-                req.fields[key] = s;
-              }
-            }
-          });
+          // Read-only snapshot conversion: never reprice or regenerate identity.
+          req.fields.addAll(PickupContract.wireFields(payload));
 
           // Attach photos using field names expected by /forms/submit:
           // multer only accepts 'firstPhoto' and 'secondPhoto' — any other name
@@ -177,11 +200,13 @@ class PickupQueue extends ChangeNotifier {
           // 'application/octet-stream' which fails multer's image-only fileFilter.
           final imageType = MediaType('image', 'jpeg');
           req.files.add(await http.MultipartFile.fromPath(
-            'firstPhoto', beforePath, contentType: imageType));
+              'firstPhoto', beforePath,
+              contentType: imageType));
           req.files.add(await http.MultipartFile.fromPath(
-            'secondPhoto', afterPath, contentType: imageType));
+              'secondPhoto', afterPath,
+              contentType: imageType));
 
-          final streamed = await req.send();
+          final streamed = await (_sendOverride?.call(req) ?? req.send());
           final response = await http.Response.fromStream(streamed);
 
           if (response.statusCode == 401) {
@@ -198,35 +223,36 @@ class PickupQueue extends ChangeNotifier {
             } catch (_) {
               // Non-fatal: route progress update failed, but pickup was recorded
             }
-            await AppDatabase.instance.deletePickup(id);
+            await _database.deletePickup(id);
             await PhotoStore.deletePhoto(beforePath);
             await PhotoStore.deletePhoto(afterPath);
           } else {
             // Non-200 (4xx/5xx): bump attempts, transition to failed if maxed
             final newAttempts = attempts + 1;
             final newStatus = newAttempts >= _maxRetries ? 'failed' : 'pending';
-            await AppDatabase.instance.updatePickupStatus(
+            await _database.updatePickupStatus(
               id,
               status: newStatus,
               attempts: newAttempts,
-              lastError: 'HTTP ${response.statusCode}: ${response.body.substring(0, response.body.length.clamp(0, 200))}',
+              lastError:
+                  'Receiver rejected pickup (HTTP ${response.statusCode})',
             );
           }
         } catch (e) {
           // Network error or file-not-found: check connectivity
-          final conn = await Connectivity().checkConnectivity();
-          if (conn == ConnectivityResult.none) {
+          final conn = await _connectivity();
+          if (conn.contains(ConnectivityResult.none)) {
             // Offline mid-flush — stop without incrementing
             break;
           }
           // Real error — bump attempts
           final newAttempts = attempts + 1;
           final newStatus = newAttempts >= _maxRetries ? 'failed' : 'pending';
-          await AppDatabase.instance.updatePickupStatus(
+          await _database.updatePickupStatus(
             id,
             status: newStatus,
             attempts: newAttempts,
-            lastError: e.toString().substring(0, e.toString().length.clamp(0, 200)),
+            lastError: 'Pickup delivery failed; retained unchanged for retry',
           );
         }
       }
@@ -244,14 +270,15 @@ class PickupQueue extends ChangeNotifier {
   /// Resetting status alone (the C5 gap in the web app) is insufficient.
   /// After reset, triggers flush immediately.
   Future<void> resetForRetry(int id) async {
-    await AppDatabase.instance.updatePickupStatus(
+    if (await _database.quarantineReason(id) != null) return;
+    await _database.updatePickupStatus(
       id,
       status: 'pending',
       attempts: 0,
       lastError: null,
     );
     await refreshCounts();
-    flush(); // fire and forget
+    await flush();
   }
 
   // ── discard ──────────────────────────────────────────────────────────────────
@@ -264,7 +291,7 @@ class PickupQueue extends ChangeNotifier {
       required String afterPath,
       String reason = ''}) async {
     debugPrint('[PickupQueue] Discard id=$id reason="$reason"');
-    await AppDatabase.instance.deletePickup(id);
+    await _database.deletePickup(id);
     await PhotoStore.deletePhoto(beforePath);
     await PhotoStore.deletePhoto(afterPath);
     await refreshCounts();

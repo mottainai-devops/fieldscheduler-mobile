@@ -21,6 +21,7 @@ import 'package:path/path.dart' as p;
 class AppDatabase {
   AppDatabase._();
   static final AppDatabase instance = AppDatabase._();
+  AppDatabase.forTesting(Database database) : _db = database;
 
   Database? _db;
 
@@ -34,7 +35,7 @@ class AppDatabase {
     final path = p.join(dbPath, 'fieldworker.db');
     return openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -46,6 +47,19 @@ class AppDatabase {
       await db.execute(
           'CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_cache_route_id ON schedule_cache(route_id)');
     }
+    if (oldVersion < 3) await migratePickupContract(db);
+  }
+
+  /// Old local rows contain no authenticated billing snapshot. Do not invent
+  /// a plan or identity; retain the exact payload, route, files and attempts.
+  static Future<void> migratePickupContract(Database db) async {
+    await db.execute(
+        'ALTER TABLE pending_pickups ADD COLUMN quarantine_reason TEXT');
+    await db.update('pending_pickups', {
+      'status': 'failed',
+      'quarantine_reason':
+          'Legacy pickup has no verifiable billing snapshot — hold for reconciliation',
+    });
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -66,6 +80,7 @@ class AppDatabase {
                                 CHECK(status IN ('pending','failed')),
         attempts      INTEGER NOT NULL DEFAULT 0,
         last_error    TEXT,
+        quarantine_reason TEXT,
         enqueued_at   INTEGER NOT NULL
       )
     ''');
@@ -113,7 +128,7 @@ class AppDatabase {
     final db = await database;
     return db.query(
       'pending_pickups',
-      where: "status = 'pending'",
+      where: "status = 'pending' AND quarantine_reason IS NULL",
       orderBy: 'enqueued_at ASC',
     );
   }
@@ -142,11 +157,25 @@ class AppDatabase {
       {
         'status': status,
         'attempts': attempts,
-        if (lastError != null) 'last_error': lastError,
+        'last_error': lastError,
       },
       where: 'id = ?',
       whereArgs: [id],
     );
+  }
+
+  Future<String?> quarantineReason(int id) async {
+    final db = await database;
+    final rows = await db.query('pending_pickups',
+        columns: ['quarantine_reason'], where: 'id = ?', whereArgs: [id]);
+    return rows.isEmpty ? null : rows.single['quarantine_reason'] as String?;
+  }
+
+  Future<void> quarantinePickup(int id, String reason) async {
+    final db = await database;
+    await db.update(
+        'pending_pickups', {'status': 'failed', 'quarantine_reason': reason},
+        where: 'id = ?', whereArgs: [id]);
   }
 
   Future<void> deletePickup(int id) async {
@@ -226,14 +255,20 @@ class AppDatabase {
         payload_json = excluded.payload_json,
         cached_at   = excluded.cached_at
       ''',
-      [workerId ?? 0, routeDate ?? '', routeId, payload, DateTime.now().millisecondsSinceEpoch],
+      [
+        workerId ?? 0,
+        routeDate ?? '',
+        routeId,
+        payload,
+        DateTime.now().millisecondsSinceEpoch
+      ],
     );
   }
 
   /// Retrieve cached route + customers for a given routeId.
   /// Returns null if no cache entry exists.
-  Future<({Map<String, dynamic> route, List<dynamic> customers})?> getCachedRoute(
-      int routeId) async {
+  Future<({Map<String, dynamic> route, List<dynamic> customers})?>
+      getCachedRoute(int routeId) async {
     final db = await database;
     final rows = await db.query(
       'schedule_cache',

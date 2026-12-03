@@ -85,7 +85,8 @@ class LotCache with WidgetsBindingObserver {
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw) as List<dynamic>;
-        _lots = decoded.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        _lots =
+            decoded.map((e) => Map<String, dynamic>.from(e as Map)).toList();
       } catch (_) {
         _lots = [];
       }
@@ -104,7 +105,8 @@ class LotCache with WidgetsBindingObserver {
 
     try {
       final freshLots = await ApiService.getAssignedLots(token);
-      _lots = freshLots.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      _lots =
+          freshLots.map((e) => Map<String, dynamic>.from(e as Map)).toList();
       _cachedAt = DateTime.now().millisecondsSinceEpoch;
       await _persist();
     } catch (_) {
@@ -124,6 +126,17 @@ class LotCache with WidgetsBindingObserver {
   }
 
   // ─── Lot resolution ──────────────────────────────────────────────────────────
+
+  /// Pickup pricing must never use a suffix-only ownership guess.
+  Map<String, dynamic> resolveCanonicalCode(String code) {
+    final matches = _lots.where((lot) => lot['lotCode'] == code).toList();
+    if (!RegExp(r'^[A-Z][A-Z0-9]*-[0-9]{3,}$').hasMatch(code) ||
+        matches.length != 1) {
+      throw const NoAccessibleLotException(
+          'Exact, unique canonical lot required. Refresh Lots or contact your administrator.');
+    }
+    return Map<String, dynamic>.from(matches.single);
+  }
 
   /// Resolve the lot for a customer at submit time.
   ///

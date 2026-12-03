@@ -14,6 +14,8 @@ import '../services/database.dart';
 import '../services/lot_cache.dart';
 import '../services/photo_store.dart';
 import '../services/pickup_queue.dart';
+import '../services/pickup_contract.dart';
+import '../widgets/pickup_plan_selector.dart';
 import '../utils/theme.dart';
 
 /// Pickup submission screen for supervisors.
@@ -75,6 +77,21 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
 
   String _binType = 'Wheelie Bin 240L';
   String _wheelieBinType = 'Residential';
+  String? _pricingPlanId;
+  bool get _monthly => _cd['monthlyBilling'] == true;
+  String get _billingMode =>
+      PickupContract.billingMode(_customerType, monthly: _monthly);
+
+  void _resetIneligiblePlan() {
+    final choices = PickupContract.availablePlans(
+        customerType: _customerType,
+        binType: _binType,
+        wheelieType: _wheelieBinType,
+        monthly: _monthly);
+    if (_pricingPlanId != PickupContract.existingService &&
+        !choices.contains(_pricingPlanId)) _pricingPlanId = null;
+  }
+
   File? _beforePhoto;
   File? _afterPhoto;
   bool _isSubmitting = false;
@@ -118,19 +135,23 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
 
   // ─── Customer field accessors ────────────────────────────────────────────────
 
-  Map<String, dynamic> get _cd => widget.customer['customer'] ?? widget.customer;
+  Map<String, dynamic> get _cd =>
+      widget.customer['customer'] ?? widget.customer;
 
   String get _customerName {
     // Null-guard: strip trailing " - " or " -" that appears when unitCode is
     // empty and the name template leaves a dangling separator.
-    final raw = (_cd['name'] ?? widget.customer['customerName'] ?? '').toString().trim();
+    final raw = (_cd['name'] ?? widget.customer['customerName'] ?? '')
+        .toString()
+        .trim();
     // Remove trailing " -" with optional whitespace
     return raw.replaceAll(RegExp(r'\s*-\s*$'), '');
   }
+
   String get _customerPhone => (_cd['phone'] ?? '').toString();
   String get _customerAddress => (_cd['address'] ?? '').toString();
-  String get _mafCode =>
-      (_cd['customermaf'] ?? _cd['maf'] ?? '').toString();
+  String get _mafCode => (_cd['customermaf'] ?? _cd['maf'] ?? '').toString();
+
   /// Returns the building identifier for this customer.
   /// Item 4 (Tranche 5B): mafCode and CUST-id fallbacks removed.
   /// arcgisBuildingId fallback also removed (Tranche 5B correction, Pattern #8):
@@ -144,12 +165,15 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
     if (id.isNotEmpty && id != 'null') return id;
     return '';
   }
+
   String get _unitCode => (_cd['unitCode'] ?? '').toString();
   // Item 1b: use override (user selection or customer data) when available.
-  String get _socioClass => _socioClassOverride ?? (_cd['socioClass'] ?? '').toString();
+  String get _socioClass =>
+      _socioClassOverride ?? (_cd['socioClass'] ?? '').toString();
 
   String get _customerType =>
-      (_cd['customerType'] ?? _cd['billingType'] ?? _cd['type'] ?? '').toString();
+      (_cd['customerType'] ?? _cd['billingType'] ?? _cd['type'] ?? '')
+          .toString();
 
   String get _compositeCustomerId {
     final bId = _buildingId;
@@ -169,9 +193,15 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
           as Map<String, dynamic>;
       setState(() {
         _binType = (state['binType'] as String?) ?? _binType;
-        _wheelieBinType = (state['wheelieBinType'] as String?) ?? _wheelieBinType;
+        _wheelieBinType =
+            (state['wheelieBinType'] as String?) ?? _wheelieBinType;
         _incidentController.text = (state['incidentReport'] as String?) ?? '';
         _binQtyController.text = (state['binQuantity'] as String?) ?? '1';
+        // Old drafts have no selection: never supply one during rehydration.
+        _pricingPlanId = state['pricingPlanVersion'] == PickupContract.version
+            ? state['pricingPlanId'] as String?
+            : null;
+        _resetIneligiblePlan();
       });
       // Rehydrate photo paths
       final beforePath = draft['before_photo_path'] as String?;
@@ -200,6 +230,9 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
       'wheelieBinType': _wheelieBinType,
       'incidentReport': _incidentController.text.trim(),
       'binQuantity': _binQtyController.text.trim(),
+      'pricingPlanId': _pricingPlanId,
+      'pricingPlanVersion':
+          _pricingPlanId == null ? null : PickupContract.version,
     };
     await AppDatabase.instance.upsertDraft({
       'route_customer_id': _draftKey,
@@ -250,8 +283,7 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
     return s.isEmpty || s == 'null' || s == 'undefined';
   }
 
-  static void _addField(
-      http.MultipartRequest req, String key, dynamic value) {
+  static void _addField(http.MultipartRequest req, String key, dynamic value) {
     if (!_isBlank(value)) {
       req.fields[key] = value.toString().trim();
     }
@@ -282,14 +314,11 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
     }
     // Item 1b (Tranche 5B): PAYT residential pickups require an explicit socio-class.
     // Fixed Billing / Monthly Billing customers are exempt (price set by tariff).
-    final ctL = _customerType.toLowerCase();
-    final isPaytResidential = (ctL.contains('payt') || ctL.contains('residential')) &&
-        !ctL.contains('monthly') &&
-        !ctL.contains('fixed') &&
-        !ctL.contains('business') &&
-        !ctL.contains('commercial');
+    final isPaytResidential = _billingMode == 'PAYT' &&
+        !PickupContract.commercial(_customerType, _wheelieBinType);
     if (isPaytResidential && _socioClass.isEmpty) {
-      setState(() => _error = 'Socio-Economic Class is required for PAYT residential pickups. Please select Low, Medium, or High.');
+      setState(() => _error =
+          'Socio-Economic Class is required for PAYT residential pickups. Please select Low, Medium, or High.');
       return;
     }
     setState(() {
@@ -301,10 +330,11 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
       final auth = context.read<AuthProvider>();
 
       // ── D5: Resolve webhook URL from cached lot by customerType ──────────────
-      final lot = lotCache.resolveByMafCode(_mafCode);
+      final lot = lotCache.resolveCanonicalCode(
+          (_cd['lotCode'] ?? widget.customer['lotCode'] ?? _mafCode)
+              .toString());
 
-      final isMonthly = _customerType.toLowerCase().contains('monthly') ||
-          (_cd['monthlyBilling'] == true);
+      final isMonthly = _billingMode == 'MONTHLY';
       final webhookUrl = isMonthly
           ? (lot['monthlyWebhook'] as String?)
           : (lot['paytWebhook'] as String?);
@@ -323,7 +353,8 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
           auth.workerId?.toString() ??
           '';
       final companyId = prefs.getString('companyId') ?? auth.companyId ?? '';
-      final companyName = prefs.getString('companyName') ?? auth.companyName ?? '';
+      final companyName =
+          prefs.getString('companyName') ?? auth.companyName ?? '';
       final supervisorFullName = auth.workerName ?? 'Supervisor';
       final qty = int.tryParse(_binQtyController.text.trim()) ?? 1;
       final customerEmail =
@@ -331,8 +362,7 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
       final latitude = (_cd['latitude'] ?? _cd['lat'] ?? '').toString();
       final longitude =
           (_cd['longitude'] ?? _cd['lng'] ?? _cd['lon'] ?? '').toString();
-      final pickUpDate =
-          DateTime.now().toIso8601String().substring(0, 10);
+      final pickUpDate = DateTime.now().toIso8601String().substring(0, 10);
 
       final payload = <String, dynamic>{};
 
@@ -361,6 +391,13 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
       }
       addToPayload('unitCode', _unitCode);
       addToPayload('customerType', _customerType);
+      addToPayload('billingMode', _billingMode);
+      if (_billingMode == 'PAYT' &&
+          _pricingPlanId != null &&
+          _pricingPlanId != PickupContract.existingService) {
+        addToPayload('pricingPlanId', _pricingPlanId);
+        addToPayload('pricingPlanVersion', PickupContract.version);
+      }
       addToPayload('socioClass', _socioClass);
       addToPayload('binType', _binType);
       if (_isWheelieType(_binType)) {
@@ -380,7 +417,7 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
           await PhotoStore.storePhoto(_afterPhoto!, prefix: 'after');
 
       // ── E7: Enqueue — no direct network call here ────────────────────────────
-      await pickupQueue.enqueue(
+      final queuedId = await pickupQueue.enqueue(
         routeId: widget.routeId,
         customerId: widget.customerId,
         customerName: _customerName,
@@ -394,19 +431,23 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
       // E6: Delete draft on successful enqueue
       await AppDatabase.instance.deleteDraft(_draftKey);
 
+      final held =
+          await AppDatabase.instance.quarantineReason(queuedId) != null;
       // E7: Trigger flush in background (fire and forget)
-      pickupQueue.flush();
+      if (!held) pickupQueue.flush();
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Pickup queued — will submit when online'),
+          SnackBar(
+            content: Text(held
+                ? 'Pickup held locally — existing service requires verification'
+                : 'Pickup queued — will submit when online'),
             backgroundColor: Colors.orange,
             duration: Duration(seconds: 3),
           ),
         );
         // Return true so route_detail_screen marks customer as picked optimistically
-        Navigator.pop(context, true);
+        Navigator.pop(context, !held);
       }
     } on QueueFullException catch (e) {
       setState(() {
@@ -457,20 +498,18 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
               if (_customerAddress.isNotEmpty)
                 _infoRow('Address', _customerAddress),
               if (_mafCode.isNotEmpty) _infoRow('MAF Code', _mafCode),
-              if (_buildingId.isNotEmpty)
-                _infoRow('Building ID', _buildingId),
+              if (_buildingId.isNotEmpty) _infoRow('Building ID', _buildingId),
               if (_customerType.isNotEmpty)
                 _infoRow('Customer Type', _customerType),
               // Item 1b (Tranche 5B): show a selector for PAYT residential customers
               // when socioClass is not already set from customer data.
               Builder(builder: (context) {
-                final ctL = _customerType.toLowerCase();
-                final isPaytRes = (ctL.contains('payt') || ctL.contains('residential')) &&
-                    !ctL.contains('monthly') && !ctL.contains('fixed') &&
-                    !ctL.contains('business') && !ctL.contains('commercial');
+                final isPaytRes = _billingMode == 'PAYT' &&
+                    !PickupContract.commercial(_customerType, _wheelieBinType);
                 if (!isPaytRes) {
                   // Non-PAYT: just show the value if present
-                  if (_socioClass.isNotEmpty) return _infoRow('Socio Class', _socioClass);
+                  if (_socioClass.isNotEmpty)
+                    return _infoRow('Socio Class', _socioClass);
                   return const SizedBox.shrink();
                 }
                 // PAYT residential: show dropdown selector
@@ -481,20 +520,24 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                     if (_socioClassOverride == null)
                       Container(
                         margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
                           color: Colors.red.withOpacity(0.15),
                           borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: Colors.red.withOpacity(0.5)),
+                          border:
+                              Border.all(color: Colors.red.withOpacity(0.5)),
                         ),
                         child: const Row(
                           children: [
-                            Icon(Icons.warning_amber_rounded, color: Colors.red, size: 16),
+                            Icon(Icons.warning_amber_rounded,
+                                color: Colors.red, size: 16),
                             SizedBox(width: 6),
                             Expanded(
                               child: Text(
                                 'Socio-Economic Class required — select below',
-                                style: TextStyle(color: Colors.red, fontSize: 12),
+                                style:
+                                    TextStyle(color: Colors.red, fontSize: 12),
                               ),
                             ),
                           ],
@@ -505,11 +548,21 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                       dropdownColor: AppTheme.bgCard,
                       style: const TextStyle(color: Colors.white),
                       decoration: _inputDecoration('Socio-Economic Class *'),
-                      hint: const Text('Select class', style: TextStyle(color: Colors.grey)),
+                      hint: const Text('Select class',
+                          style: TextStyle(color: Colors.grey)),
                       items: const [
-                        DropdownMenuItem(value: 'low', child: Text('LOW', style: TextStyle(color: Colors.white))),
-                        DropdownMenuItem(value: 'medium', child: Text('MEDIUM', style: TextStyle(color: Colors.white))),
-                        DropdownMenuItem(value: 'high', child: Text('HIGH', style: TextStyle(color: Colors.white))),
+                        DropdownMenuItem(
+                            value: 'low',
+                            child: Text('LOW',
+                                style: TextStyle(color: Colors.white))),
+                        DropdownMenuItem(
+                            value: 'medium',
+                            child: Text('MEDIUM',
+                                style: TextStyle(color: Colors.white))),
+                        DropdownMenuItem(
+                            value: 'high',
+                            child: Text('HIGH',
+                                style: TextStyle(color: Colors.white))),
                       ],
                       onChanged: (v) {
                         setState(() => _socioClassOverride = v);
@@ -537,7 +590,10 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                         ))
                     .toList(),
                 onChanged: (v) {
-                  setState(() => _binType = v ?? _binType);
+                  setState(() {
+                    _binType = v ?? _binType;
+                    _resetIneligiblePlan();
+                  });
                   _scheduleDraftSave();
                 },
               ),
@@ -556,11 +612,24 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                           ))
                       .toList(),
                   onChanged: (v) {
-                    setState(() => _wheelieBinType = v ?? _wheelieBinType);
+                    setState(() {
+                      _wheelieBinType = v ?? _wheelieBinType;
+                      _resetIneligiblePlan();
+                    });
                     _scheduleDraftSave();
                   },
                 ),
               ],
+              PickupPlanSelector(
+                  customerType: _customerType,
+                  binType: _binType,
+                  wheelieType: _wheelieBinType,
+                  monthly: _monthly,
+                  value: _pricingPlanId,
+                  onChanged: (value) {
+                    setState(() => _pricingPlanId = value);
+                    _scheduleDraftSave();
+                  }),
               const SizedBox(height: 12),
               TextFormField(
                 controller: _binQtyController,
@@ -628,48 +697,45 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(_error!,
-                          style: const TextStyle(color: Colors.red)),
+                      Text(_error!, style: const TextStyle(color: Colors.red)),
                       // Fix B: Offer a self-service refresh when lot resolution fails
-                      if (_isLotError) ...
-                        [
-                          const SizedBox(height: 8),
-                          TextButton.icon(
-                            onPressed: _isSubmitting
-                                ? null
-                                : () async {
+                      if (_isLotError) ...[
+                        const SizedBox(height: 8),
+                        TextButton.icon(
+                          onPressed: _isSubmitting
+                              ? null
+                              : () async {
+                                  setState(() {
+                                    _isSubmitting = true;
+                                    _error = null;
+                                    _isLotError = false;
+                                  });
+                                  try {
+                                    await lotCache.forceRefresh();
+                                    setState(() => _isSubmitting = false);
+                                    ScaffoldMessenger.of(context)
+                                        .showSnackBar(const SnackBar(
+                                      content: Text(
+                                          'Lot assignments refreshed — try again'),
+                                      backgroundColor: Colors.green,
+                                      duration: Duration(seconds: 3),
+                                    ));
+                                  } catch (e) {
                                     setState(() {
-                                      _isSubmitting = true;
-                                      _error = null;
-                                      _isLotError = false;
+                                      _error =
+                                          'Refresh failed: ${e.toString().replaceFirst('Exception: ', '')}';
+                                      _isLotError = true;
+                                      _isSubmitting = false;
                                     });
-                                    try {
-                                      await lotCache.forceRefresh();
-                                      setState(() => _isSubmitting = false);
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(const SnackBar(
-                                        content: Text(
-                                            'Lot assignments refreshed — try again'),
-                                        backgroundColor: Colors.green,
-                                        duration: Duration(seconds: 3),
-                                      ));
-                                    } catch (e) {
-                                      setState(() {
-                                        _error =
-                                            'Refresh failed: ${e.toString().replaceFirst('Exception: ', '')}';
-                                        _isLotError = true;
-                                        _isSubmitting = false;
-                                      });
-                                    }
-                                  },
-                            icon: const Icon(Icons.refresh,
-                                color: Colors.orange, size: 18),
-                            label: const Text('Refresh Lots',
-                                style: TextStyle(color: Colors.orange)),
-                            style: TextButton.styleFrom(
-                                padding: EdgeInsets.zero),
-                          ),
-                        ],
+                                  }
+                                },
+                          icon: const Icon(Icons.refresh,
+                              color: Colors.orange, size: 18),
+                          label: const Text('Refresh Lots',
+                              style: TextStyle(color: Colors.orange)),
+                          style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -705,8 +771,7 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
               const Center(
                 child: Text(
                   'Pickup will be submitted when online',
-                  style: TextStyle(
-                      color: AppTheme.textSecondary, fontSize: 12),
+                  style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
                 ),
               ),
               const SizedBox(height: 32),
@@ -775,15 +840,15 @@ class _PickupSubmissionScreenState extends State<PickupSubmissionScreen> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Icon(Icons.camera_alt_outlined,
-                        color: required ? Colors.orange : AppTheme.textSecondary,
+                        color:
+                            required ? Colors.orange : AppTheme.textSecondary,
                         size: 28),
                     const SizedBox(height: 6),
                     Text(
                       label + (required ? ' *' : ''),
                       style: TextStyle(
-                        color: required
-                            ? Colors.orange
-                            : AppTheme.textSecondary,
+                        color:
+                            required ? Colors.orange : AppTheme.textSecondary,
                         fontSize: 12,
                       ),
                     ),
